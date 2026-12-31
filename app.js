@@ -55,6 +55,8 @@ const statusLabel = (s) => (STATUS[s] ? STATUS[s].label : 'No data for this time
 const pill = (s) => `<span class="pill s-${statusClass(s)}">${esc(statusShort(s))}</span>`;
 
 const route = () => S.cfg.routes.find((r) => r.id === S.routeId);
+// Waypoints in driving order: the start of the drive comes first.
+const driveOrder = (r) => (S.dir === 'E' ? r.waypoints : [...r.waypoints].reverse());
 
 // ---------- loading ----------
 async function getJson(url) {
@@ -167,7 +169,7 @@ function stateAt(offset) {
 const closuresAt = (st, routeId, dir) => st.lcs
   .filter((c) => c.route === routeId && (!dir || !'EWNS'.includes(c.dir) || c.dir === dir || c.dir === ''))
   .filter((c) => c.start <= st.t && (c.end === null || c.end >= st.t))
-  .sort((a, b) => a.mp0 - b.mp0);
+  .sort((a, b) => (dir === 'W' ? b.mp0 - a.mp0 : a.mp0 - b.mp0));
 
 // Checkpoints on one route and direction. Caltrans lists several records per
 // checkpoint: one for cars and extras for trucks.
@@ -319,7 +321,13 @@ function renderStrip() {
   const W = Math.max(780, box.clientWidth);
   const L = 14;
   const R = 14;
-  const x = (mp) => L + ((mp - r.mpMin) / (r.mpMax - r.mpMin)) * (W - L - R);
+  // The drive always runs left to right, so westbound mirrors the map.
+  const east = S.dir === 'E';
+  const x = (mp) => {
+    const f = (mp - r.mpMin) / (r.mpMax - r.mpMin);
+    return L + (east ? f : 1 - f) * (W - L - R);
+  };
+  const wps = driveOrder(r);
   const P0 = 74; // top of elevation profile
   const P1 = 168; // bottom of profile
   const maxElev = 8000;
@@ -336,14 +344,14 @@ function renderStrip() {
   g += `<polyline points="${pts.join(' ')}" fill="none" stroke="var(--axis)" stroke-width="1.5"/>`;
 
   // Waypoints with weather for the selected time
-  r.waypoints.forEach((w, i) => {
+  wps.forEach((w, i) => {
     const wxNow = wx(r, w, st.t);
     const cx = x(w.mp);
     const nameY = i % 2 ? 26 : 12;
     g += `<line x1="${cx}" x2="${cx}" y1="${nameY + 4}" y2="${y(w.elev)}" stroke="var(--grid)"/>`;
     g += `<circle cx="${cx}" cy="${y(w.elev)}" r="3" fill="var(--ink2)"/>`;
-    const anchor = i === 0 ? 'start' : i === r.waypoints.length - 1 ? 'end' : 'middle';
-    const tx = i === 0 ? cx - 4 : i === r.waypoints.length - 1 ? cx + 4 : cx;
+    const anchor = i === 0 ? 'start' : i === wps.length - 1 ? 'end' : 'middle';
+    const tx = i === 0 ? cx - 4 : i === wps.length - 1 ? cx + 4 : cx;
     let tip = `<b>${esc(w.name)}</b>${w.elev.toLocaleString()} ft`;
     let line = '';
     if (wxNow) {
@@ -358,8 +366,8 @@ function renderStrip() {
 
   // Condition band
   for (const s of segs) {
-    const x0 = x(s.a);
-    const w = Math.max(1, x(s.b) - x0 - 2);
+    const x0 = Math.min(x(s.a), x(s.b));
+    const w = Math.max(1, Math.abs(x(s.b) - x(s.a)) - 2);
     const tip = `<b>${esc(statusLabel(s.status))}</b>${esc(s.startName)} to ${esc(s.endName)}<br>${Math.round(s.b - s.a)} miles`;
     g += `<rect ${tipAttr(tip)} x="${x0 + 1}" y="${BAND}" width="${w}" height="${BH}" rx="3" class="f-${statusClass(s.status)}"/>`;
     if (w > 54) {
@@ -385,17 +393,19 @@ function renderStrip() {
     const a = Math.min(c.mp0, c.mp1 ?? c.mp0);
     const b = Math.max(c.mp0, c.mp1 ?? c.mp0);
     if (b < r.mpMin || a > r.mpMax) continue;
-    const x0 = x(Math.max(a, r.mpMin));
-    const w = Math.max(8, x(Math.min(b, r.mpMax)) - x0);
+    const xa = x(Math.max(a, r.mpMin));
+    const xb = x(Math.min(b, r.mpMax));
+    const x0 = Math.min(xa, xb);
+    const w = Math.max(8, Math.abs(xb - xa));
     const isFull = c.type === 'Full';
     g += `<rect ${tipAttr(closureTip(c))} x="${x0}" y="${CL}" width="${w}" height="8" rx="2" fill="${isFull ? 'var(--closed)' : 'var(--ink2)'}"/>`;
   }
   g += `<text class="sec" x="${L}" y="${H - 2}">${closures.length ? 'Bars above mark closures. Hover for details.' : 'No closures on this route at this time.'}</text>`;
-  g += `<text class="sec" x="${W - R}" y="${H - 2}" text-anchor="end">${S.dir === 'E' ? 'direction of travel →' : '← direction of travel'}</text>`;
+  g += `<text class="sec" x="${W - R}" y="${H - 2}" text-anchor="end">direction of travel →</text>`;
 
-  box.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="Route conditions from west to east">${g}</svg>`;
-  $('stripTitle').textContent = `${r.label}: ${r.waypoints[0].name} to ${r.waypoints[r.waypoints.length - 1].name}`;
-  $('stripNote').textContent = 'West is on the left. The grey shape is elevation. The colored band is chain control for cars. Dots are checkpoints.';
+  box.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="Route conditions in driving order, left to right">${g}</svg>`;
+  $('stripTitle').textContent = `${r.label}: ${wps[0].name} to ${wps[wps.length - 1].name}`;
+  $('stripNote').textContent = `The drive runs left to right, so ${east ? 'west' : 'east'} is on the left. The grey shape is elevation. The colored band is chain control for cars. Dots are checkpoints.`;
 }
 
 function closureTip(c) {
@@ -415,7 +425,7 @@ function renderTimeline() {
   const cols = HOURS * 2 + 1;
   const cw = (W - TL.gutter - TL.right) / cols;
   const colX = (offset) => TL.gutter + (offset + HOURS) * cw;
-  const rows = r.waypoints;
+  const rows = driveOrder(r);
   const H = TL.top + rows.length * (TL.rowH + TL.gap) + 4;
   TL.cw = cw; TL.W = W; TL.H = H;
   let g = '';
@@ -555,6 +565,7 @@ function renderDetails() {
 
   const cpRows = (routeId, dir, lo, hi) => checkpoints(routeId, dir)
     .filter((cp) => cp.mp >= lo && cp.mp <= hi)
+    .sort((a, b) => (dir === 'W' ? b.mp - a.mp : a.mp - b.mp))
     .map((cp) => {
       const cs = carStatus(cp, st.get);
       const since = st.mode === 'live' ? cp.recs.filter((q) => q.status === cs.status).map((q) => q.since).filter(Boolean)[0] : null;
