@@ -1,6 +1,8 @@
 import { fetchLive, STATUS, rankOf } from './lib/caltrans.js';
 
-const HOURS = 168; // slider reach in each direction
+const HOURS = 168; // reach in each direction
+const CRUISE_MPH = 55;
+const SLOW_MPH = 30; // in snow or chain control
 const LAKE_ROUTES = [
   { id: 'SR-89', mpMin: 30, mpMax: 86 },
   { id: 'SR-267', mpMin: 0, mpMax: 12 },
@@ -14,6 +16,9 @@ const tipAttr = (html) => `data-tip="${esc(html)}"`;
 const S = {
   routeId: localStorage.getItem('route') || 'I-80',
   dir: localStorage.getItem('dir') || 'E',
+  view: localStorage.getItem('view') || 'moment', // 'moment' or 'drive'
+  zoom: localStorage.getItem('zoom') || 'day', // snowfall grid: 'day' or 'weeks'
+  lead: Number(localStorage.getItem('lead') || 0), // hours from home to the route start
   offset: 0, // hours from now; 0 means live
   base: Math.floor(Date.now() / 3600e3) * 3600, // epoch second of the current hour
   cfg: null,
@@ -23,6 +28,8 @@ const S = {
   index: null,
   weather: null,
   alerts: {},
+  days: [],
+  worstCache: new Map(),
   mountainOnly: true,
 };
 
@@ -30,11 +37,17 @@ const S = {
 const TZ = 'America/Los_Angeles';
 const fmtFull = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const fmtHour = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' });
-const fmtDay = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'short', day: 'numeric' });
+const fmtDate = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'long', month: 'short', day: 'numeric' });
+const fmtDow = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'short' });
+const fmtNum = new Intl.DateTimeFormat('en-US', { timeZone: TZ, day: 'numeric' });
+const fmtKey = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+const fmtClock = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
 const fmtH = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', hourCycle: 'h23' });
 const full = (t) => fmtFull.format(t * 1000);
 const hourLabel = (t) => fmtHour.format(t * 1000);
+const clock = (t) => fmtClock.format(t * 1000);
 const pacificHour = (t) => Number(fmtH.format(t * 1000)) % 24;
+const shortHour = (h) => `${h % 12 || 12}${h < 12 ? 'a' : 'p'}`;
 const nowSec = () => Date.now() / 1000;
 const timeAt = (offset) => (offset === 0 ? nowSec() : S.base + offset * 3600);
 const selectedTime = () => timeAt(S.offset);
@@ -47,6 +60,21 @@ function relative(offset) {
   return offset < 0 ? `${txt} ago` : `${txt} from now`;
 }
 
+// Calendar days (Pacific time) covered by the ±7 day window.
+function buildDays() {
+  const map = new Map();
+  for (let o = -HOURS; o <= HOURS; o++) {
+    const t = S.base + o * 3600;
+    const key = fmtKey.format(t * 1000);
+    if (!map.has(key)) map.set(key, { key, t, min: o, max: o, hours: new Map() });
+    const d = map.get(key);
+    d.max = o;
+    d.hours.set(pacificHour(t), o);
+  }
+  S.days = [...map.values()];
+}
+const dayOf = (offset) => S.days.find((d) => offset >= d.min && offset <= d.max);
+
 // ---------- status helpers ----------
 const CLASS_BY_RANK = ['good', 'warning', 'serious', 'critical', 'critical', 'closed'];
 const statusClass = (s) => (s === '?' || s === undefined ? 'unknown' : CLASS_BY_RANK[rankOf(s)] || 'unknown');
@@ -57,6 +85,7 @@ const pill = (s) => `<span class="pill s-${statusClass(s)}">${esc(statusShort(s)
 const route = () => S.cfg.routes.find((r) => r.id === S.routeId);
 // Waypoints in driving order: the start of the drive comes first.
 const driveOrder = (r) => (S.dir === 'E' ? r.waypoints : [...r.waypoints].reverse());
+const summitOf = (r) => [...r.waypoints].sort((a, b) => b.elev - a.elev)[0];
 
 // ---------- loading ----------
 async function getJson(url) {
@@ -115,7 +144,7 @@ async function loadWeather() {
 
 async function loadAlerts() {
   for (const r of S.cfg.routes) {
-    const top = [...r.waypoints].sort((a, b) => b.elev - a.elev)[0];
+    const top = summitOf(r);
     try {
       const data = await getJson(`https://api.weather.gov/alerts/active?point=${top.lat},${top.lon}`);
       S.alerts[r.id] = data.features.map((f) => f.properties).map((p) => ({
@@ -178,7 +207,13 @@ function checkpoints(routeId, dir) {
   for (const r of S.live.cc) {
     if (r.route !== routeId || (dir && r.dir !== dir)) continue;
     const key = `${r.mp}|${r.dir}`;
-    if (!groups.has(key)) groups.set(key, { mp: r.mp, dir: r.dir, name: r.name.replace(/,?\s*\([^)]*holding only[^)]*\)/i, ''), elev: r.elev, recs: [], holdingOnly: /holding only/i.test(r.name) });
+    if (!groups.has(key)) {
+      groups.set(key, {
+        mp: r.mp, dir: r.dir, elev: r.elev, recs: [],
+        name: r.name.replace(/,?\s*\([^)]*holding only[^)]*\)/i, ''),
+        holdingOnly: /holding only/i.test(r.name),
+      });
+    }
     groups.get(key).recs.push(r);
   }
   return [...groups.values()].sort((a, b) => a.mp - b.mp);
@@ -200,7 +235,7 @@ function segments(r, dir, cps, st) {
   const segs = [];
   let pos = east ? r.mpMin : r.mpMax;
   let cur = st.mode === 'forecast' ? '?' : 'R-0';
-  let startName = east ? 'start of route' : 'end of route';
+  let startName = 'the start of the route';
   const close = (to, nextName) => {
     const a = Math.max(r.mpMin, Math.min(pos, to));
     const b = Math.min(r.mpMax, Math.max(pos, to));
@@ -237,14 +272,117 @@ const worstOf = (segs) => {
   return worst;
 };
 
+// Worst chain control on the current route at an hour offset. Cached per render.
+function worstAt(offset) {
+  if (!S.worstCache.has(offset)) {
+    const r = route();
+    S.worstCache.set(offset, worstOf(segments(r, S.dir, checkpoints(r.id, S.dir), stateAt(offset))));
+  }
+  return S.worstCache.get(offset);
+}
+
+// ---------- the drive ----------
+// When you would reach each waypoint if you left at the selected time.
+// Returns [{ w, t, slow }] in driving order.
+function drivePlan(r, offset) {
+  const st = stateAt(offset);
+  const wps = driveOrder(r);
+  const segs = segments(r, S.dir, checkpoints(r.id, S.dir), st);
+  let t = st.t + (S.dir === 'E' ? S.lead * 3600 : 0);
+  const plan = [{ w: wps[0], t, slow: false }];
+  for (let i = 1; i < wps.length; i++) {
+    const miles = Math.abs(wps[i].mp - wps[i - 1].mp);
+    const mid = (wps[i].mp + wps[i - 1].mp) / 2;
+    const seg = segs.find((s) => mid >= s.a && mid <= s.b);
+    const snowing = (wx(r, wps[i - 1], t)?.snow || 0) >= 0.1;
+    const slow = snowing || (seg && rankOf(seg.status) >= 1);
+    t += (miles / (slow ? SLOW_MPH : CRUISE_MPH)) * 3600;
+    plan.push({ w: wps[i], t, slow });
+  }
+  return plan;
+}
+
+// The time that matters at each waypoint: arrival time in drive view, the
+// selected time otherwise.
+function timeLookup(r, offset) {
+  if (S.view !== 'drive') {
+    const t = timeAt(offset);
+    return { plan: null, at: () => t };
+  }
+  const plan = drivePlan(r, offset);
+  const byName = new Map(plan.map((p) => [p.w.name, p.t]));
+  return { plan, at: (w) => byName.get(w.name) };
+}
+
 // ---------- rendering: time bar ----------
 function renderTime() {
   const st = stateAt(S.offset);
-  $('timeLabel').textContent = S.offset === 0 ? full(st.t) : hourLabel(st.t);
+  const when = S.offset === 0 ? full(st.t) : hourLabel(st.t);
+  $('timeLabel').textContent = S.view === 'drive' ? `Leave ${when}` : when;
   const names = { live: 'Live', recorded: 'Recorded', inferred: 'Partly known', forecast: 'Forecast' };
   $('modeChip').textContent = names[st.mode];
   $('timeRel').textContent = relative(S.offset);
-  $('slider').value = S.offset;
+  for (const b of $('viewButtons').children) b.setAttribute('aria-pressed', b.dataset.view === S.view);
+  renderCalendar();
+  renderDriveBar();
+}
+
+function renderCalendar() {
+  const r = route();
+  const top = summitOf(r);
+  const sel = dayOf(S.offset);
+  const today = dayOf(0);
+
+  $('days').innerHTML = S.days.map((d) => {
+    let snow = 0;
+    let worst;
+    for (const o of d.hours.values()) {
+      snow += wx(r, top, S.base + o * 3600)?.snow || 0;
+      if (o > 0) continue;
+      const s = worstAt(o);
+      if (s !== undefined && (worst === undefined || rankOf(s) > rankOf(worst))) worst = s;
+    }
+    const tipText = `<b>${esc(fmtDate.format(d.t * 1000))}</b>` +
+      (snow >= 0.1 ? `${snow.toFixed(1)} in of snow at ${esc(top.name)}` : `No snow at ${esc(top.name)}`) +
+      (worst !== undefined ? `<br>Worst chain control: ${esc(statusShort(worst))}` : '');
+    return `<button class="day${d === today ? ' today' : ''}" data-day="${d.key}" aria-pressed="${d === sel}" ${tipAttr(tipText)}>
+      <span class="dow">${d === today ? 'Today' : esc(fmtDow.format(d.t * 1000))}</span>
+      <span class="num">${esc(fmtNum.format(d.t * 1000))}</span>
+      <span class="snow">${snow >= 0.1 ? `❄ ${snow.toFixed(snow < 10 ? 1 : 0)}″` : ''}</span>
+      ${worst !== undefined ? `<span class="dot s-${statusClass(worst)}"></span>` : ''}
+    </button>`;
+  }).join('');
+
+  let cells = '';
+  for (let h = 0; h < 24; h++) {
+    const o = sel.hours.get(h);
+    if (o === undefined) { cells += `<button class="hour" disabled>${shortHour(h)}</button>`; continue; }
+    const cls = snowClass(wx(r, top, S.base + o * 3600)?.snow || 0);
+    cells += `<button class="hour${o === 0 ? ' now' : ''}" data-o="${o}" aria-pressed="${o === S.offset}">${o === 0 ? 'now' : shortHour(h)}` +
+      `${cls ? `<i style="background:var(--snow${cls})"></i>` : ''}</button>`;
+  }
+  $('hours').innerHTML = cells;
+  // Keep the selected day in view when the chip row scrolls sideways.
+  const chip = $('days').querySelector('[aria-pressed="true"]');
+  const rowEl = $('days');
+  if (chip && (chip.offsetLeft < rowEl.scrollLeft || chip.offsetLeft + chip.offsetWidth > rowEl.scrollLeft + rowEl.clientWidth)) {
+    rowEl.scrollLeft = chip.offsetLeft - rowEl.clientWidth / 2 + chip.offsetWidth / 2;
+  }
+}
+
+function renderDriveBar() {
+  const bar = $('driveBar');
+  bar.hidden = S.view !== 'drive';
+  if (bar.hidden) return;
+  const r = route();
+  const plan = drivePlan(r, S.offset);
+  const top = plan.find((p) => p.w === summitOf(r));
+  $('leadLabel').hidden = S.dir !== 'E';
+  $('leadPlace').textContent = plan[0].w.name;
+  $('lead').value = String(S.lead);
+  const stops = [plan[0], top, plan[plan.length - 1]].filter((p, i, a) => p && a.indexOf(p) === i);
+  $('driveLine').innerHTML = stops.map((p) => `${esc(p.w.name)} <b>${esc(clock(p.t))}</b>`).join(' → ') +
+    ` <span class="muted">· assumes ${CRUISE_MPH} mph, ${SLOW_MPH} mph in snow or chain control</span>`;
 }
 
 function renderAlerts() {
@@ -256,27 +394,29 @@ function renderAlerts() {
 }
 
 // ---------- rendering: summary ----------
-function weatherLine(r, t) {
-  const rows = r.waypoints.map((w) => ({ w, x: wx(r, w, t) })).filter((o) => o.x);
+function weatherLine(r, look) {
+  const rows = r.waypoints.map((w) => ({ w, x: wx(r, w, look.at(w)) })).filter((o) => o.x);
   if (!rows.length) return null;
-  const top = [...r.waypoints].sort((a, b) => b.elev - a.elev)[0];
-  const summit = wx(r, top, t);
+  const top = summitOf(r);
+  const summit = wx(r, top, look.at(top));
   const snowiest = [...rows].sort((a, b) => b.x.snow - a.x.snow)[0];
+  const arrive = (w) => (look.plan ? ` when you get there (${clock(look.at(w))})` : '');
   const parts = [];
-  if (snowiest.x.snow > 0) parts.push(`Snow is heaviest at ${snowiest.w.name}: ${snowiest.x.snow.toFixed(1)} in/hr.`);
-  else if (rows.some((o) => o.x.rain > 0)) parts.push('Rain on the route, no snow.');
-  else parts.push('No snow or rain on the route.');
-  if (summit) parts.push(`${top.name}: ${Math.round(summit.temp)}°F, gusts ${Math.round(summit.gust)} mph.`);
+  if (snowiest.x.snow > 0) parts.push(`Snow is heaviest at ${snowiest.w.name}${arrive(snowiest.w)}: ${snowiest.x.snow.toFixed(1)} in/hr.`);
+  else if (rows.some((o) => o.x.rain > 0)) parts.push(look.plan ? 'Rain along the drive, no snow.' : 'Rain on the route, no snow.');
+  else parts.push(look.plan ? 'No snow or rain along the drive.' : 'No snow or rain on the route.');
+  if (summit) parts.push(`${top.name}${look.plan ? ` at ${clock(look.at(top))}` : ''}: ${Math.round(summit.temp)}°F, gusts ${Math.round(summit.gust)} mph.`);
   return { text: parts.join(' '), snow: snowiest.x.snow, where: snowiest.w.name };
 }
 
 function renderSummary() {
   const r = route();
   const st = stateAt(S.offset);
+  const look = timeLookup(r, S.offset);
   const cps = checkpoints(r.id, S.dir);
   const segs = segments(r, S.dir, cps, st);
   const worst = worstOf(segs);
-  const weather = weatherLine(r, st.t);
+  const weather = weatherLine(r, look);
   const closures = closuresAt(st, r.id, S.dir).filter((c) => c.mp0 >= r.mpMin - 2 && c.mp0 <= r.mpMax + 2);
   const fullClosures = closures.filter((c) => c.type === 'Full');
   const bullets = [];
@@ -287,7 +427,7 @@ function renderSummary() {
     badge = { cls: 'unknown', text: 'Forecast' };
     title = weather && weather.snow > 0
       ? `Snow forecast at ${weather.where}. Expect chain controls.`
-      : 'No snow forecast on the route at this hour.';
+      : (look.plan ? 'No snow forecast along the drive.' : 'No snow forecast on the route at this hour.');
     bullets.push('Caltrans does not forecast chain controls. The strip below is grey for future times.');
   } else {
     badge = { cls: statusClass(worst), text: statusShort(worst) };
@@ -298,6 +438,7 @@ function renderSummary() {
     }
     if (segs.some((s) => s.status === '?')) bullets.push('Some checkpoints have no record for this time. Those stretches are grey.');
     if (cps.some((cp) => carStatus(cp, st.get).truck)) bullets.push('Truck restrictions are in effect.');
+    if (look.plan) bullets.push('Chain controls are shown as of the time you leave. They can change while you drive.');
   }
   for (const c of fullClosures) bullets.push(`<b>Full closure</b> near ${esc(c.near || c.from)}: ${esc(c.work)}.`);
   const lane = closures.length - fullClosures.length;
@@ -314,6 +455,7 @@ function renderSummary() {
 function renderStrip() {
   const r = route();
   const st = stateAt(S.offset);
+  const look = timeLookup(r, S.offset);
   const cps = checkpoints(r.id, S.dir);
   const segs = segments(r, S.dir, cps, st);
   const closures = closuresAt(st, r.id, S.dir);
@@ -328,8 +470,9 @@ function renderStrip() {
     return L + (east ? f : 1 - f) * (W - L - R);
   };
   const wps = driveOrder(r);
-  const P0 = 74; // top of elevation profile
-  const P1 = 168; // bottom of profile
+  const extra = look.plan ? 14 : 0; // room for the arrival-time line
+  const P0 = 74 + extra; // top of elevation profile
+  const P1 = 168 + extra; // bottom of profile
   const maxElev = 8000;
   const y = (elev) => P1 - (elev / maxElev) * (P1 - P0);
   const BAND = P1 + 4;
@@ -343,23 +486,24 @@ function renderStrip() {
   g += `<polygon points="${x(r.profile[0][0])},${P1} ${pts.join(' ')} ${x(r.profile[r.profile.length - 1][0])},${P1}" fill="var(--profile)"/>`;
   g += `<polyline points="${pts.join(' ')}" fill="none" stroke="var(--axis)" stroke-width="1.5"/>`;
 
-  // Waypoints with weather for the selected time
+  // Waypoints with weather for the selected time, or for the arrival time
   wps.forEach((w, i) => {
-    const wxNow = wx(r, w, st.t);
+    const tw = look.at(w);
+    const wxNow = wx(r, w, tw);
     const cx = x(w.mp);
     const nameY = i % 2 ? 26 : 12;
     g += `<line x1="${cx}" x2="${cx}" y1="${nameY + 4}" y2="${y(w.elev)}" stroke="var(--grid)"/>`;
     g += `<circle cx="${cx}" cy="${y(w.elev)}" r="3" fill="var(--ink2)"/>`;
     const anchor = i === 0 ? 'start' : i === wps.length - 1 ? 'end' : 'middle';
     const tx = i === 0 ? cx - 4 : i === wps.length - 1 ? cx + 4 : cx;
-    let tip = `<b>${esc(w.name)}</b>${w.elev.toLocaleString()} ft`;
-    let line = '';
+    let tip = `<b>${esc(w.name)}</b>${w.elev.toLocaleString()} ft${look.plan ? `<br>You arrive ${esc(full(tw))}` : ''}`;
+    let line = look.plan ? `<tspan x="${tx}" dy="0" style="fill:var(--accent);font-weight:600">${esc(clock(tw).replace(/ ([AP])M/, (m, c) => c.toLowerCase()))}</tspan>` : '';
     if (wxNow) {
       tip += `<br>${Math.round(wxNow.temp)}°F, gusts ${Math.round(wxNow.gust)} mph<br>Snow ${wxNow.snow.toFixed(2)} in/hr, rain ${wxNow.rain.toFixed(2)} in/hr`;
-      line = `<tspan x="${tx}" dy="0">${Math.round(wxNow.temp)}°</tspan>` +
+      line += `<tspan x="${tx}" dy="${look.plan ? 13 : 0}">${Math.round(wxNow.temp)}°</tspan>` +
         (wxNow.snow > 0 ? `<tspan x="${tx}" dy="13" font-weight="600">❄ ${wxNow.snow.toFixed(1)}″</tspan>` : wxNow.rain > 0 ? `<tspan x="${tx}" dy="13">rain</tspan>` : '');
     }
-    g += `<g ${tipAttr(tip)}><rect x="${cx - 30}" y="0" width="60" height="68" fill="transparent"/>
+    g += `<g ${tipAttr(tip)}><rect x="${cx - 30}" y="0" width="60" height="${68 + extra}" fill="transparent"/>
       <text x="${tx}" y="${nameY}" text-anchor="${anchor}" font-weight="600">${esc(w.name)}</text>
       <text class="sec" y="44" text-anchor="${anchor}">${line}</text></g>`;
   });
@@ -371,9 +515,10 @@ function renderStrip() {
     const tip = `<b>${esc(statusLabel(s.status))}</b>${esc(s.startName)} to ${esc(s.endName)}<br>${Math.round(s.b - s.a)} miles`;
     g += `<rect ${tipAttr(tip)} x="${x0 + 1}" y="${BAND}" width="${w}" height="${BH}" rx="3" class="f-${statusClass(s.status)}"/>`;
     if (w > 54) {
-      const dark = ['warning', 'serious'].includes(statusClass(s.status));
-      const fill = statusClass(s.status) === 'unknown' ? 'var(--ink2)' : statusClass(s.status) === 'closed' ? 'var(--surface)' : dark ? '#0b0b0b' : '#fff';
-      g += `<text x="${x0 + w / 2}" y="${BAND + 14}" text-anchor="middle" style="fill:${fill};font-weight:600;pointer-events:none">${esc(s.status === '?' && st.mode === 'forecast' ? 'Not forecast' : statusShort(s.status))}</text>`;
+      const cls = statusClass(s.status);
+      const fill = cls === 'unknown' ? 'var(--ink2)' : cls === 'closed' ? 'var(--surface)' : ['warning', 'serious'].includes(cls) ? '#0b0b0b' : '#fff';
+      const text = s.status === '?' && st.mode === 'forecast' ? 'Not forecast' : statusShort(s.status);
+      g += `<text x="${x0 + w / 2}" y="${BAND + 14}" text-anchor="middle" style="fill:${fill};font-weight:600;pointer-events:none">${esc(text)}</text>`;
     }
   }
 
@@ -397,15 +542,16 @@ function renderStrip() {
     const xb = x(Math.min(b, r.mpMax));
     const x0 = Math.min(xa, xb);
     const w = Math.max(8, Math.abs(xb - xa));
-    const isFull = c.type === 'Full';
-    g += `<rect ${tipAttr(closureTip(c))} x="${x0}" y="${CL}" width="${w}" height="8" rx="2" fill="${isFull ? 'var(--closed)' : 'var(--ink2)'}"/>`;
+    g += `<rect ${tipAttr(closureTip(c))} x="${x0}" y="${CL}" width="${w}" height="8" rx="2" fill="${c.type === 'Full' ? 'var(--closed)' : 'var(--ink2)'}"/>`;
   }
   g += `<text class="sec" x="${L}" y="${H - 2}">${closures.length ? 'Bars above mark closures. Hover for details.' : 'No closures on this route at this time.'}</text>`;
   g += `<text class="sec" x="${W - R}" y="${H - 2}" text-anchor="end">direction of travel →</text>`;
 
   box.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="Route conditions in driving order, left to right">${g}</svg>`;
   $('stripTitle').textContent = `${r.label}: ${wps[0].name} to ${wps[wps.length - 1].name}`;
-  $('stripNote').textContent = `The drive runs left to right, so ${east ? 'west' : 'east'} is on the left. The grey shape is elevation. The colored band is chain control for cars. Dots are checkpoints.`;
+  $('stripNote').textContent = `The drive runs left to right, so ${east ? 'west' : 'east'} is on the left. ` +
+    (look.plan ? 'Blue times show when you reach each place. Weather is for that time. ' : 'Weather is for the selected time. ') +
+    'The colored band is chain control for cars. Dots are checkpoints.';
 }
 
 function closureTip(c) {
@@ -414,7 +560,7 @@ function closureTip(c) {
     `<br>Lanes closed: ${esc(c.lanes)} of ${esc(c.total)}<br>${esc(when)}${c.onScene ? '<br>Crew on scene' : ''}`;
 }
 
-// ---------- rendering: snowfall timeline ----------
+// ---------- rendering: snowfall grid ----------
 const snowClass = (v) => (v >= 1 ? 5 : v >= 0.5 ? 4 : v >= 0.25 ? 3 : v >= 0.1 ? 2 : v > 0 ? 1 : 0);
 const TL = { gutter: 124, right: 10, top: 36, rowH: 16, gap: 2 };
 
@@ -422,45 +568,57 @@ function renderTimeline() {
   const r = route();
   const box = $('timeline');
   const W = Math.max(780, box.clientWidth);
-  const cols = HOURS * 2 + 1;
+  const day = dayOf(S.offset);
+  const dayZoom = S.zoom === 'day';
+  // Day zoom shows the selected day plus a few hours of the next, so a late
+  // departure still has room for its drive line.
+  const o0 = dayZoom ? day.min : -HOURS;
+  const o1 = dayZoom ? Math.min(HOURS, day.max + 6) : HOURS;
+  const pickMax = dayZoom ? day.max : HOURS;
+  const cols = o1 - o0 + 1;
   const cw = (W - TL.gutter - TL.right) / cols;
-  const colX = (offset) => TL.gutter + (offset + HOURS) * cw;
+  const colX = (offset) => TL.gutter + (offset - o0) * cw;
   const rows = driveOrder(r);
+  TL.rowH = dayZoom ? 22 : 16;
   const H = TL.top + rows.length * (TL.rowH + TL.gap) + 4;
-  TL.cw = cw; TL.W = W; TL.H = H;
+  Object.assign(TL, { cw, W, H, o0, dayKey: day.key });
   let g = '';
 
   // Runs of equal value become one rectangle.
   const runs = (valueAt, draw) => {
-    let start = -HOURS;
-    let cur = valueAt(-HOURS);
-    for (let o = -HOURS + 1; o <= HOURS + 1; o++) {
-      const v = o > HOURS ? Symbol('end') : valueAt(o);
+    let start = o0;
+    let cur = valueAt(o0);
+    for (let o = o0 + 1; o <= o1 + 1; o++) {
+      const v = o > o1 ? Symbol('end') : valueAt(o);
       if (v !== cur) { if (cur) draw(cur, start, o); start = o; cur = v; }
     }
   };
 
-  // Day grid
-  for (let o = -HOURS; o <= HOURS; o++) {
-    const t = timeAt(o === 0 ? 0.0001 : o);
-    if (pacificHour(S.base + o * 3600) === 0) {
-      g += `<line x1="${colX(o)}" x2="${colX(o)}" y1="14" y2="${H}" stroke="var(--grid)"/>`;
-      if (colX(o) < W - 40) g += `<text class="sec" x="${colX(o) + 3}" y="11">${esc(fmtDay.format(t * 1000))}</text>`;
+  // Time axis
+  const every = cw >= 30 ? 1 : cw >= 15 ? 2 : 3;
+  for (let o = o0; o <= o1; o++) {
+    const t = S.base + o * 3600;
+    const h = pacificHour(t);
+    if (h === 0) g += `<line x1="${colX(o)}" x2="${colX(o)}" y1="14" y2="${H}" stroke="${dayZoom ? 'var(--axis)' : 'var(--grid)'}"/>`;
+    if (dayZoom) {
+      if (h === 0 && o > o0) g += `<text x="${colX(o) + 3}" y="11" font-weight="600">${esc(fmtDow.format(t * 1000))}</text>`;
+      else if (h % every === 0) g += `<text class="sec" x="${colX(o) + cw / 2}" y="11" text-anchor="middle">${shortHour(h)}</text>`;
+    } else if (h === 0 && colX(o) < W - 40) {
+      g += `<text class="sec" x="${colX(o) + 3}" y="11">${esc(fmtDow.format(t * 1000))} ${esc(fmtNum.format(t * 1000))}</text>`;
     }
   }
 
   // Chain control history row
-  const cps = checkpoints(r.id, S.dir);
   g += `<text class="sec" x="${TL.gutter - 8}" y="28" text-anchor="end">Chain control</text>`;
   runs(
-    (o) => (o > 0 ? null : statusClass(worstOf(segments(r, S.dir, cps, stateAt(o))))),
+    (o) => (o > 0 ? null : statusClass(worstAt(o))),
     (cls, a, b) => { g += `<rect x="${colX(a)}" y="18" width="${(b - a) * cw}" height="12" class="f-${cls}"/>`; },
   );
 
   // Snowfall rows
   rows.forEach((w, i) => {
     const yy = TL.top + i * (TL.rowH + TL.gap);
-    g += `<text x="${TL.gutter - 8}" y="${yy + 12}" text-anchor="end">${esc(w.name)}</text>`;
+    g += `<text x="${TL.gutter - 8}" y="${yy + TL.rowH / 2 + 4}" text-anchor="end">${esc(w.name)}</text>`;
     g += `<rect x="${TL.gutter}" y="${yy}" width="${cols * cw}" height="${TL.rowH}" fill="var(--page)"/>`;
     runs(
       (o) => snowClass(wx(r, w, S.base + o * 3600)?.snow || 0),
@@ -468,52 +626,80 @@ function renderTimeline() {
     );
   });
 
+  // Hours past the selected day are dimmed: they are context, not choices.
+  if (dayZoom && o1 > day.max) {
+    g += `<rect x="${colX(day.max + 1)}" y="14" width="${(o1 - day.max) * cw}" height="${H - 14}" fill="var(--surface)" opacity="0.55" pointer-events="none"/>`;
+  }
   // Now marker and selection cursor
-  g += `<line x1="${colX(0.5)}" x2="${colX(0.5)}" y1="14" y2="${H}" stroke="var(--ink2)" stroke-dasharray="3 3"/>`;
-  g += `<g id="cursor"><line y1="14" y2="${H}" stroke="var(--ink)" stroke-width="2"/><path d="M-5 6 L5 6 L0 14 Z" fill="var(--ink)"/></g>`;
+  if (o0 <= 0 && o1 >= 0) g += `<line x1="${colX(0.5)}" x2="${colX(0.5)}" y1="14" y2="${H}" stroke="var(--ink2)" stroke-dasharray="3 3"/>`;
+  g += '<g id="cursor" pointer-events="none"></g>';
   box.innerHTML = `<svg id="tlsvg" width="${W}" height="${H}" role="img" aria-label="Hourly snowfall by place" style="cursor:pointer;touch-action:none">${g}</svg>`;
   updateCursor();
+
+  for (const b of $('zoomButtons').children) b.setAttribute('aria-pressed', b.dataset.zoom === S.zoom);
+  $('tlNote').textContent = 'Each row is a place on the route, in driving order from the top. ' +
+    (S.view === 'drive'
+      ? 'The line shows your drive: it slants right because you reach each place later. Click or drag to change when you leave.'
+      : 'The line marks the selected time. Click or drag to change it.') +
+    ' The top row shows the worst chain control on record for each past hour.';
 
   const svg = $('tlsvg');
   const offsetFrom = (ev) => {
     const px = ev.clientX - svg.getBoundingClientRect().left;
-    return Math.max(-HOURS, Math.min(HOURS, Math.floor((px - TL.gutter) / cw) - HOURS));
+    return Math.floor((px - TL.gutter) / cw) + o0;
   };
   let dragging = false;
-  svg.addEventListener('pointerdown', (ev) => { dragging = true; svg.setPointerCapture(ev.pointerId); setOffset(offsetFrom(ev)); });
+  const pick = (ev) => setOffset(Math.max(o0, Math.min(pickMax, offsetFrom(ev))));
+  svg.addEventListener('pointerdown', (ev) => { dragging = true; svg.setPointerCapture(ev.pointerId); pick(ev); });
   svg.addEventListener('pointerup', () => { dragging = false; });
   svg.addEventListener('pointermove', (ev) => {
-    const o = offsetFrom(ev);
-    if (dragging) setOffset(o);
+    if (dragging) pick(ev);
+    const o = Math.max(o0, Math.min(o1, offsetFrom(ev)));
     const py = ev.clientY - svg.getBoundingClientRect().top;
-    const row = Math.floor((py - TL.top) / (TL.rowH + TL.gap));
-    const w = rows[row];
+    const w = rows[Math.floor((py - TL.top) / (TL.rowH + TL.gap))];
     const t = S.base + o * 3600;
     let html = `<b>${esc(hourLabel(t))}</b>`;
     if (w) {
       const v = wx(r, w, t);
       html += esc(w.name) + (v ? `<br>Snow ${v.snow.toFixed(2)} in/hr<br>${Math.round(v.temp)}°F, gusts ${Math.round(v.gust)} mph` : '<br>No weather data');
     } else if (o <= 0) {
-      html += esc(statusLabel(worstOf(segments(r, S.dir, cps, stateAt(o)))));
+      html += esc(statusLabel(worstAt(o)));
     }
     showTip(html, ev.clientX, ev.clientY);
   });
   svg.addEventListener('pointerleave', hideTip);
 }
 
+// A vertical line for one moment. A slanted line through the rows for a drive.
 function updateCursor() {
   const c = $('cursor');
-  if (c) c.setAttribute('transform', `translate(${TL.gutter + (S.offset + HOURS + 0.5) * TL.cw},0)`);
+  if (!c) return;
+  const r = route();
+  const half = S.offset === 0 ? 0 : 0.5; // "now" is an instant; other picks are whole hours
+  const X = (t) => TL.gutter + ((t - S.base) / 3600 - TL.o0 + half) * TL.cw;
+  const x0 = X(selectedTime());
+  let g = '';
+  if (S.view === 'drive') {
+    const plan = drivePlan(r, S.offset);
+    const pts = plan.map((p, i) => [X(p.t), TL.top + i * (TL.rowH + TL.gap) + TL.rowH / 2]);
+    const path = [[x0, 14], ...pts].map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ');
+    g += `<polyline points="${path}" fill="none" stroke="var(--surface)" stroke-width="6" stroke-linejoin="round"/>`;
+    g += `<polyline points="${path}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round"/>`;
+    for (const [px, py] of pts) g += `<circle cx="${px.toFixed(1)}" cy="${py}" r="4" fill="var(--ink)" stroke="var(--surface)" stroke-width="2"/>`;
+  } else {
+    g += `<line x1="${x0}" x2="${x0}" y1="14" y2="${TL.H}" stroke="var(--ink)" stroke-width="2"/>`;
+  }
+  g += `<path d="M${x0 - 5} 6 L${x0 + 5} 6 L${x0} 14 Z" fill="var(--ink)"/>`;
+  c.innerHTML = g;
 }
 
 // ---------- rendering: cameras ----------
 function cameraList() {
   const r = route();
-  const cams = S.live.cctv
+  return S.live.cctv
     .filter((c) => c.route === r.id && c.mp >= r.mpMin && c.mp <= r.mpMax)
     .filter((c) => !S.mountainOnly || c.elev >= 3000)
     .sort((a, b) => (S.dir === 'E' ? a.mp - b.mp : b.mp - a.mp));
-  return cams;
 }
 
 function renderCameras() {
@@ -613,12 +799,14 @@ function renderTimeDependent() {
   renderAlerts();
   renderSummary();
   renderStrip();
-  updateCursor();
+  if (S.zoom === 'day' && TL.dayKey !== dayOf(S.offset).key) renderTimeline();
+  else updateCursor();
   updateCameras();
   renderDetails();
 }
 
 function renderAll() {
+  S.worstCache.clear();
   renderControls();
   renderTimeline();
   renderCameras();
@@ -631,6 +819,12 @@ function setOffset(v) {
   if (next === S.offset) return;
   S.offset = next;
   renderTimeDependent();
+}
+
+function setPref(key, value) {
+  S[key] = value;
+  localStorage.setItem(key === 'routeId' ? 'route' : key, value);
+  renderAll();
 }
 
 const tip = $('tip');
@@ -648,25 +842,42 @@ document.addEventListener('mousemove', (ev) => {
   else if (!ev.target.closest || !ev.target.closest('#tlsvg')) hideTip();
 });
 
-$('slider').addEventListener('input', (ev) => setOffset(Number(ev.target.value)));
 $('nowButton').addEventListener('click', () => setOffset(0));
-for (const b of document.querySelectorAll('[data-step]')) b.addEventListener('click', () => setOffset(S.offset + Number(b.dataset.step)));
-$('routeButtons').addEventListener('click', (ev) => {
-  const id = ev.target.dataset.route;
-  if (!id) return;
-  S.routeId = id; localStorage.setItem('route', id); renderAll();
+$('days').addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-day]');
+  if (!el) return;
+  const d = S.days.find((x) => x.key === el.dataset.day);
+  // Keep the hour of day when it exists on the new day.
+  const hour = pacificHour(S.base + S.offset * 3600);
+  const o = d.hours.get(hour);
+  setOffset(o !== undefined ? o : (hour < 12 ? d.min : d.max));
 });
-$('dirButtons').addEventListener('click', (ev) => {
-  const d = ev.target.dataset.dir;
-  if (!d) return;
-  S.dir = d; localStorage.setItem('dir', d); renderAll();
+$('hours').addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-o]');
+  if (el) setOffset(Number(el.dataset.o));
 });
+document.addEventListener('keydown', (ev) => {
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(ev.target.tagName) || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === 'ArrowLeft') setOffset(S.offset - (ev.shiftKey ? 24 : 1));
+  else if (ev.key === 'ArrowRight') setOffset(S.offset + (ev.shiftKey ? 24 : 1));
+  else return;
+  ev.preventDefault();
+});
+$('viewButtons').addEventListener('click', (ev) => { if (ev.target.dataset.view) setPref('view', ev.target.dataset.view); });
+$('zoomButtons').addEventListener('click', (ev) => { if (ev.target.dataset.zoom) setPref('zoom', ev.target.dataset.zoom); });
+$('lead').addEventListener('change', (ev) => setPref('lead', Number(ev.target.value)));
+$('routeButtons').addEventListener('click', (ev) => { if (ev.target.dataset.route) setPref('routeId', ev.target.dataset.route); });
+$('dirButtons').addEventListener('click', (ev) => { if (ev.target.dataset.dir) setPref('dir', ev.target.dataset.dir); });
 $('mountainOnly').addEventListener('change', (ev) => { S.mountainOnly = ev.target.checked; renderCameras(); });
 let resizeTimer;
 window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { renderStrip(); renderTimeline(); }, 150); });
 
 async function refresh() {
+  const selected = S.base + S.offset * 3600;
   S.base = Math.floor(Date.now() / 3600e3) * 3600;
+  // Keep the same clock hour selected when the current hour rolls over.
+  if (S.offset !== 0) S.offset = Math.max(-HOURS, Math.min(HOURS, Math.round((selected - S.base) / 3600)));
+  buildDays();
   await Promise.all([loadLive(), loadHistory()]);
   renderAll();
 }
@@ -675,6 +886,7 @@ async function start() {
   try {
     S.cfg = await getJson('route.json');
     if (!S.cfg.routes.some((r) => r.id === S.routeId)) S.routeId = S.cfg.routes[0].id;
+    buildDays();
     renderLegends();
     await Promise.all([loadLive(), loadHistory()]);
     renderAll();

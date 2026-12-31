@@ -26,15 +26,25 @@
       <span id="timeRel" class="muted"></span>
     </div>
     <div class="steps">
-      <button data-step="-24" title="Back one day">−1 day</button>
-      <button data-step="-1" title="Back one hour">−1 h</button>
+      <div class="seg" id="viewButtons" role="group" aria-label="What the selected time means">
+        <button data-view="moment" title="Show every place at the selected time">Whole route at this time</button>
+        <button data-view="drive" title="Show each place at the time you would reach it">Leave at this time</button>
+      </div>
       <button id="nowButton" class="primary">Now</button>
-      <button data-step="1" title="Forward one hour">+1 h</button>
-      <button data-step="24" title="Forward one day">+1 day</button>
     </div>
   </div>
-  <input id="slider" type="range" min="-168" max="168" step="1" value="0" aria-label="Hours from now">
-  <div class="sliderends muted"><span>7 days ago</span><span>now</span><span>7 days ahead</span></div>
+  <div id="days" class="days" role="group" aria-label="Day"></div>
+  <div id="hours" class="hours" role="group" aria-label="Hour"></div>
+  <div id="driveBar" class="drivebar small" hidden>
+    <label id="leadLabel">Drive from home to <span id="leadPlace"></span>:
+      <select id="lead">
+        <option value="0">0 min</option><option value="0.5">30 min</option><option value="1">1 h</option>
+        <option value="1.5">1.5 h</option><option value="2">2 h</option><option value="2.5">2.5 h</option>
+        <option value="3">3 h</option><option value="3.5">3.5 h</option><option value="4">4 h</option>
+      </select>
+    </label>
+    <span id="driveLine"></span>
+  </div>
 </section>
 
 <main>
@@ -49,8 +59,14 @@
   </section>
 
   <section class="card">
-    <h2>Snowfall along the route, 7 days back to 7 days ahead</h2>
-    <p class="muted small">Each row is a place on the route, in driving order from the top. Click or drag to pick a time. The top row shows the worst chain control on record for each past hour.</p>
+    <div class="cardhead">
+      <h2>Snowfall along the route</h2>
+      <div class="seg small" id="zoomButtons" role="group" aria-label="Time range">
+        <button data-zoom="day">Selected day</button>
+        <button data-zoom="weeks">2 weeks</button>
+      </div>
+    </div>
+    <p class="muted small" id="tlNote"></p>
     <div class="scroll"><div id="timeline"></div></div>
     <div class="legend" id="snowLegend"></div>
   </section>

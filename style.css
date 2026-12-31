@@ -68,21 +68,43 @@ p { margin: 4px 0 10px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
 
 .timebar {
-  position: sticky; top: 0; z-index: 5;
+  z-index: 5;
   background: var(--surface); border-block: 1px solid var(--grid);
   padding: 10px 20px 6px;
 }
 .timebar > * { max-width: 1160px; margin-inline: auto; }
 .timehead { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
 .timelabel { font-size: 18px; font-weight: 600; margin-right: 8px; }
-.steps { display: flex; gap: 6px; }
+.steps { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .steps button {
   border: 1px solid var(--axis); background: var(--surface); color: var(--ink);
   border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer;
 }
 .steps button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-#slider { display: block; width: 100%; margin-top: 8px; accent-color: var(--accent); }
-.sliderends { display: flex; justify-content: space-between; font-size: 12px; }
+.days { position: relative; display: flex; gap: 4px; overflow-x: auto; margin-top: 8px; padding-bottom: 2px; }
+.day {
+  flex: 1 0 60px; position: relative; text-align: center; cursor: pointer;
+  border: 1px solid var(--grid); border-radius: 8px; background: var(--surface);
+  color: var(--ink); font: inherit; padding: 4px 2px 2px;
+}
+.day .dow { display: block; font-size: 11px; color: var(--ink2); }
+.day .num { display: block; font-size: 16px; font-weight: 600; line-height: 1.15; }
+.day .snow { display: block; font-size: 11px; height: 15px; color: var(--ink2); }
+.day .dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; }
+.day.today .dow { color: var(--accent); font-weight: 700; }
+.day[aria-pressed="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.hours { display: flex; gap: 2px; overflow-x: auto; margin-top: 6px; }
+.hour {
+  flex: 1 0 30px; position: relative; cursor: pointer; border: 0; border-radius: 4px;
+  background: var(--page); color: var(--ink2); font: inherit; font-size: 11px; padding: 5px 0 8px;
+}
+.hour i { position: absolute; left: 3px; right: 3px; bottom: 2px; height: 3px; border-radius: 2px; }
+.hour.now { box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); }
+.hour[aria-pressed="true"] { background: var(--ink); color: var(--surface); font-weight: 700; box-shadow: none; }
+.hour:disabled { opacity: 0.3; cursor: default; }
+.drivebar { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; margin-top: 8px; }
+.drivebar select { font: inherit; }
+.seg.small button { padding: 4px 10px; font-size: 13px; }
 
 .chip {
   display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 99px;
@@ -151,3 +173,6 @@ footer { max-width: 1200px; margin: 0 auto; padding: 4px 20px 30px; }
 }
 .tip b { display: block; }
 [data-tip] { cursor: default; }
+
+@media (min-height: 760px) and (min-width: 900px) { .timebar { position: sticky; top: 0; } }
+[hidden] { display: none !important; }
