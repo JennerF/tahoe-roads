@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tahoe road conditions</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>Tahoe road conditions</h1>
+  <div class="controls">
+    <div class="seg" id="routeButtons" role="group" aria-label="Route"></div>
+    <div class="seg" id="dirButtons" role="group" aria-label="Direction">
+      <button data-dir="E">Eastbound, to Tahoe</button>
+      <button data-dir="W">Westbound, home</button>
+    </div>
+  </div>
+</header>
+
+<section class="timebar" aria-label="Time">
+  <div class="timehead">
+    <div>
+      <span id="timeLabel" class="timelabel">Loading…</span>
+      <span id="modeChip" class="chip"></span>
+      <span id="timeRel" class="muted"></span>
+    </div>
+    <div class="steps">
+      <button data-step="-24" title="Back one day">−1 day</button>
+      <button data-step="-1" title="Back one hour">−1 h</button>
+      <button id="nowButton" class="primary">Now</button>
+      <button data-step="1" title="Forward one hour">+1 h</button>
+      <button data-step="24" title="Forward one day">+1 day</button>
+    </div>
+  </div>
+  <input id="slider" type="range" min="-168" max="168" step="1" value="0" aria-label="Hours from now">
+  <div class="sliderends muted"><span>7 days ago</span><span>now</span><span>7 days ahead</span></div>
+</section>
+
+<main>
+  <div id="alerts"></div>
+  <section id="summary" class="card summary"></section>
+
+  <section class="card">
+    <h2 id="stripTitle">Route</h2>
+    <p class="muted small" id="stripNote"></p>
+    <div class="scroll"><div id="strip"></div></div>
+    <div class="legend" id="statusLegend"></div>
+  </section>
+
+  <section class="card">
+    <h2>Snowfall along the route, 7 days back to 7 days ahead</h2>
+    <p class="muted small">Each row is a place on the route, west at the top. Click or drag to pick a time. The top row shows the worst chain control on record for each past hour.</p>
+    <div class="scroll"><div id="timeline"></div></div>
+    <div class="legend" id="snowLegend"></div>
+  </section>
+
+  <section class="card">
+    <div class="cardhead">
+      <h2>Webcams</h2>
+      <label class="small"><input type="checkbox" id="mountainOnly" checked> Above 3,000 ft only</label>
+    </div>
+    <p class="muted small" id="camNote"></p>
+    <div id="cameras" class="cams"></div>
+  </section>
+
+  <section class="card">
+    <h2>Details</h2>
+    <details open><summary id="closureSummary">Closures</summary><div id="closures"></div></details>
+    <details><summary>Chain control checkpoints</summary><div id="checkpoints"></div></details>
+    <details><summary id="signSummary">Highway signs (live only)</summary><div id="signs"></div></details>
+    <details><summary>Roads around the lake: SR-89, SR-267, SR-28</summary><div id="lake"></div></details>
+  </section>
+</main>
+
+<footer class="muted small">
+  <p id="dataStatus"></p>
+  <p>Chain controls, closures, cameras and signs come from <a href="https://cwwp2.dot.ca.gov/documentation/">Caltrans District 3 feeds</a>.
+  Hourly weather comes from <a href="https://open-meteo.com/">Open-Meteo</a>. Alerts come from the <a href="https://www.weather.gov/">National Weather Service</a>.
+  Check <a href="https://quickmap.dot.ca.gov/">Caltrans QuickMap</a> or call 1-800-427-7623 before you drive.</p>
+</footer>
+
+<div id="tip" class="tip" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
